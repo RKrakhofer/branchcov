@@ -1,0 +1,16 @@
+# build artifacts
+/branchcov
+/branchcov.exe
+/branchcov-linux-arm64
+
+# coverage artifacts
+coverage.out
+coverage.txt
+
+# test binaries
+*.test
+
+# editors / OS
+.idea/
+.vscode/
+.DS_Store

@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test (C0 profile)
+        run: make test
+
+      - name: Build CLI
+        run: make build
+
+      - name: C0/C1 coverage gate
+        run: ./branchcov -fail-under-c0 90 -fail-under-c1 80 coverage.out .
+
+      - name: JSON report
+        run: ./branchcov -json coverage.out . > coverage-c1.json
+
+      - name: Upload coverage artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: |
+            coverage.out
+            coverage-c1.json
+          if-no-files-found: ignore
