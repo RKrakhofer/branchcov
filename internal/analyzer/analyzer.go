@@ -27,10 +27,13 @@
 //	        distributed over the entries)
 //
 //	switch / type switch / select:
-//	    one outcome per case clause, covered if the clause body ran
-//	    plus "no clause matched" (only when the construct has no default
-//	    clause), covered if the construct was entered more often than the
-//	    sum of its clause bodies
+//	    one outcome per case clause, covered if its counter is > 0
+//	    (Go emits a zero-statement counter block even for empty clauses)
+//	    plus "no clause matched" / "no clause ready" (only when the
+//	    construct has no default clause), covered if the construct was
+//	    entered more often than the sum of its clause counters; with a
+//	    fallthrough in a switch, a negative result is undecidable because
+//	    one entry can increment several clause counters
 //
 // The short-circuit sub-branches of `&&` / `||` are NOT measurable: Go's
 // coverage instrumentation does not emit separate blocks for them.
@@ -166,11 +169,11 @@ func (fa *fileAnalyzer) branches(file *ast.File) []Branch {
 				out = append(out, b)
 			}
 		case *ast.ForStmt:
-			if b, ok := fa.loopBranch(KindFor, node.Pos(), node.Body); ok {
+			if b, ok := fa.loopBranch(KindFor, node.Pos(), node.Body, node.Cond == nil); ok {
 				out = append(out, b)
 			}
 		case *ast.RangeStmt:
-			if b, ok := fa.loopBranch(KindRange, node.Pos(), node.Body); ok {
+			if b, ok := fa.loopBranch(KindRange, node.Pos(), node.Body, false); ok {
 				out = append(out, b)
 			}
 		case *ast.SwitchStmt:
@@ -234,8 +237,9 @@ func (fa *fileAnalyzer) ifBranch(node *ast.IfStmt) (Branch, bool) {
 	}, true
 }
 
-// loopBranch analyses a for or range loop.
-func (fa *fileAnalyzer) loopBranch(kind string, header token.Pos, body *ast.BlockStmt) (Branch, bool) {
+// loopBranch analyses a for or range loop. A conditionless "for {}" has no
+// zero-iteration path, so it gets only the "body executed" outcome.
+func (fa *fileAnalyzer) loopBranch(kind string, header token.Pos, body *ast.BlockStmt, condless bool) (Branch, bool) {
 	if body == nil || len(body.List) == 0 {
 		return Branch{}, false
 	}
@@ -250,15 +254,20 @@ func (fa *fileAnalyzer) loopBranch(kind string, header token.Pos, body *ast.Bloc
 	}
 
 	bodyExecuted, zeroIterations, zeroUnknown := loopOutcomes(headerCount, bodyCount)
+	outcomes := []Outcome{{Label: "body executed", Covered: bodyExecuted}}
+	if !condless {
+		outcomes = append(outcomes, Outcome{
+			Label:   "zero iterations",
+			Covered: zeroIterations,
+			Unknown: zeroUnknown,
+		})
+	}
 
 	return Branch{
-		File: fa.name,
-		Line: fa.line(header),
-		Kind: kind,
-		Outcomes: []Outcome{
-			{Label: "body executed", Covered: bodyExecuted},
-			{Label: "zero iterations", Covered: zeroIterations, Unknown: zeroUnknown},
-		},
+		File:     fa.name,
+		Line:     fa.line(header),
+		Kind:     kind,
+		Outcomes: outcomes,
 	}, true
 }
 
@@ -313,9 +322,14 @@ func (fa *fileAnalyzer) switchBranches(node *ast.SwitchStmt) []Branch {
 	}
 
 	// Without a default clause the construct can be entered without any
-	// clause matching.
+	// clause matching. A fallthrough can make one entry increment several
+	// clause counters, so a negative result is then undecidable.
 	if !hasDefault && complete && tagKnown {
-		outcomes = append(outcomes, unmatchedOutcome("no clause matched", tagCount, sum, hasEmptyClause(clauses)))
+		o := unmatchedOutcome("no clause matched", tagCount, sum)
+		if !o.Covered && hasFallthrough(node.Body.List) {
+			o.Unknown = true
+		}
+		outcomes = append(outcomes, o)
 	}
 
 	return []Branch{{
@@ -355,7 +369,7 @@ func (fa *fileAnalyzer) typeSwitchBranches(node *ast.TypeSwitchStmt) []Branch {
 	}
 
 	if !hasDefault && complete && tagKnown {
-		outcomes = append(outcomes, unmatchedOutcome("no clause matched", tagCount, sum, hasEmptyClause(clauses)))
+		outcomes = append(outcomes, unmatchedOutcome("no clause matched", tagCount, sum))
 	}
 
 	return []Branch{{
@@ -382,7 +396,7 @@ func (fa *fileAnalyzer) selectBranches(node *ast.SelectStmt) []Branch {
 	}
 
 	if !hasDefault && complete && tagKnown {
-		outcomes = append(outcomes, unmatchedOutcome("no clause ready", tagCount, sum, hasEmptyClause(clauses)))
+		outcomes = append(outcomes, unmatchedOutcome("no clause ready", tagCount, sum))
 	}
 
 	return []Branch{{
@@ -397,17 +411,15 @@ func (fa *fileAnalyzer) selectBranches(node *ast.SelectStmt) []Branch {
 type clause struct {
 	label string
 	count int
-	// empty marks a clause with an empty body: its counter is always 0,
-	// even when the clause matched.
-	empty bool
 }
 
 // clauses analyses a list of case clauses. It returns the clauses, whether
-// one of them is a default clause and whether all clause bodies could be
-// located in the coverage profile.
+// one of them is a default clause and whether all clauses could be located
+// in the coverage profile.
 //
 // Both switch statements (*ast.CaseClause) and select statements
-// (*ast.CommClause) are supported.
+// (*ast.CommClause) are supported. Go emits a zero-statement counter block
+// after the colon of an empty clause, so even empty clauses are measurable.
 func (fa *fileAnalyzer) clauses(list []ast.Stmt, label func(ast.Stmt) string) ([]clause, bool, bool) {
 	var out []clause
 	hasDefault := false
@@ -416,14 +428,13 @@ func (fa *fileAnalyzer) clauses(list []ast.Stmt, label func(ast.Stmt) string) ([
 	for _, stmt := range list {
 		var body []ast.Stmt
 		var isDefault bool
+		var colon token.Pos
 
 		switch cl := stmt.(type) {
 		case *ast.CaseClause:
-			body = cl.Body
-			isDefault = cl.List == nil
+			body, isDefault, colon = cl.Body, cl.List == nil, cl.Colon
 		case *ast.CommClause:
-			body = cl.Body
-			isDefault = cl.Comm == nil
+			body, isDefault, colon = cl.Body, cl.Comm == nil, cl.Colon
 		default:
 			continue
 		}
@@ -431,12 +442,11 @@ func (fa *fileAnalyzer) clauses(list []ast.Stmt, label func(ast.Stmt) string) ([
 		if isDefault {
 			hasDefault = true
 		}
-		if len(body) == 0 {
-			// An empty clause body never runs.
-			out = append(out, clause{label: label(stmt), count: 0, empty: true})
-			continue
+		pos := colon + 1
+		if len(body) > 0 {
+			pos = body[0].Pos()
 		}
-		count, ok := fa.countAt(body[0].Pos())
+		count, ok := fa.countAt(pos)
 		if !ok {
 			complete = false
 			continue
@@ -447,10 +457,16 @@ func (fa *fileAnalyzer) clauses(list []ast.Stmt, label func(ast.Stmt) string) ([
 	return out, hasDefault, complete
 }
 
-// hasEmptyClause reports whether one of the clauses has an empty body.
-func hasEmptyClause(clauses []clause) bool {
-	for _, c := range clauses {
-		if c.empty {
+// hasFallthrough reports whether a switch contains a fallthrough statement.
+// With a fallthrough, one switch entry can increment several clause counters,
+// so their sum no longer equals the number of entries that matched a clause.
+func hasFallthrough(list []ast.Stmt) bool {
+	for _, stmt := range list {
+		cl, ok := stmt.(*ast.CaseClause)
+		if !ok || len(cl.Body) == 0 {
+			continue
+		}
+		if br, ok := cl.Body[len(cl.Body)-1].(*ast.BranchStmt); ok && br.Tok == token.FALLTHROUGH {
 			return true
 		}
 	}
@@ -461,22 +477,16 @@ func hasEmptyClause(clauses []clause) bool {
 // clause that reports the entries which matched no clause at all.
 //
 // tagCount is the number of times the construct was entered, sum the total
-// number of clause body executions. An entry that matched a clause with an
-// empty body contributes nothing to sum, so when empty clauses exist the
-// outcome is only decidable in the "not covered" direction: tagCount <= sum
-// proves that every entry matched a measurable clause, while tagCount > sum
-// cannot tell "matched the empty clause" from "matched nothing".
-func unmatchedOutcome(label string, tagCount, sum int, hasEmpty bool) Outcome {
-	o := Outcome{Label: label, Covered: tagCount > sum}
-	if o.Covered && hasEmpty {
-		o.Covered = false
-		o.Unknown = true
-	}
-	return o
+// of its clause counters. tagCount > sum proves that at least one entry
+// matched no clause; the converse holds only when no fallthrough inflates
+// sum (checked by the caller).
+func unmatchedOutcome(label string, tagCount, sum int) Outcome {
+	return Outcome{Label: label, Covered: tagCount > sum}
 }
 
 // countAt returns the execution counter of the coverage block that
-// contains pos.
+// contains pos. Go emits zero-statement blocks with Start == End for empty
+// case clauses; such a point block matches exactly its start position.
 func (fa *fileAnalyzer) countAt(pos token.Pos) (int, bool) {
 	if pos == token.NoPos {
 		return 0, false
@@ -492,6 +502,12 @@ func (fa *fileAnalyzer) countAt(pos token.Pos) (int, bool) {
 		return 0, false
 	}
 	b := fa.blocks[idx-1]
+	if b.Start == b.End {
+		if b.Start == target {
+			return b.Count, true
+		}
+		return 0, false
+	}
 	if target.Before(b.Start) || !target.Before(b.End) {
 		return 0, false
 	}

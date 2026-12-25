@@ -240,9 +240,9 @@ func TestAnalyzeEdgeFixture(t *testing.T) {
 			{25, KindSwitch, "case n > 0", true, false},
 			{25, KindSwitch, "default", false, false},
 
-			// EmptyCase: the body of "case 1" is empty and can
-			// therefore never be measured.
-			{42, KindSwitch, "case 1", false, false},
+			// EmptyCase: Go emits a zero-statement counter block for
+			// the empty "case 1", so its execution is measurable.
+			{42, KindSwitch, "case 1", true, false},
 			{42, KindSwitch, "default", true, false},
 
 			// AssignTypeSwitch: only the int case was taken.
@@ -330,13 +330,20 @@ func F(n int) int {
 // source, generates a coverage profile and analyses it.
 func buildEmptyCaseFixture(t *testing.T, testSrc string) *Result {
 	t.Helper()
+	return buildSourceFixture(t, emptyCaseSource, testSrc)
+}
+
+// buildSourceFixture compiles src together with testSrc, generates a coverage
+// profile and analyses it.
+func buildSourceFixture(t *testing.T, src, testSrc string) *Result {
+	t.Helper()
 
 	goBin, err := exec.LookPath("go")
 	if err != nil {
 		t.Skip("go toolchain not available:", err)
 	}
 
-	root := writeModule(t, "example.com/x", "x.go", emptyCaseSource)
+	root := writeModule(t, "example.com/x", "x.go", src)
 	if err := os.WriteFile(filepath.Join(root, "x_test.go"), []byte(testSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -377,11 +384,10 @@ func outcomeOf(t *testing.T, res *Result, line int, label string) Outcome {
 	return Outcome{}
 }
 
-func TestAnalyzeEmptyCaseNoDefaultIsUndecidable(t *testing.T) {
-	// The only entry matches the empty case 1: its body contributes
-	// nothing to the clause sum, so "no clause matched" cannot be decided
-	// from the counters - it is not covered, the entry just matched a
-	// clause that has nothing to measure.
+func TestAnalyzeEmptyCaseNoDefaultIsDecidable(t *testing.T) {
+	// Go emits a zero-statement counter block for the empty case 1, so its
+	// execution is measurable: the single entry matched case 1, therefore
+	// "no clause matched" definitely did not happen.
 	res := buildEmptyCaseFixture(t, `package x
 
 import "testing"
@@ -393,13 +399,135 @@ func TestF(t *testing.T) {
 }
 `)
 
+	clause := outcomeOf(t, res, 4, "case 1")
+	if !clause.Covered || clause.Unknown {
+		t.Errorf("case 1 = %+v, want covered and decidable", clause)
+	}
 	o := outcomeOf(t, res, 4, "no clause matched")
-	if !o.Unknown {
-		t.Errorf(`outcome = %+v, want Unknown: the entry matched the empty case body, `+
-			`so the counters cannot tell whether any entry matched nothing`, o)
+	if o.Unknown {
+		t.Errorf(`outcome = %+v, want a decidable outcome`, o)
 	}
 	if o.Covered {
-		t.Errorf(`outcome = %+v, want it not to be marked covered`, o)
+		t.Errorf(`outcome = %+v, want it not to be covered`, o)
+	}
+}
+
+func TestAnalyzeEmptyCaseNoMatchIsCovered(t *testing.T) {
+	// An entry that matches nothing is distinct from an entry matching the
+	// empty case 1: both contribute to the tag counter, only the latter
+	// increments the zero-statement block of case 1.
+	res := buildEmptyCaseFixture(t, `package x
+
+import "testing"
+
+func TestF(t *testing.T) {
+	if F(1) != 0 || F(9) != 0 {
+		t.Fatal("F")
+	}
+}
+`)
+
+	clause := outcomeOf(t, res, 4, "case 1")
+	if !clause.Covered || clause.Unknown {
+		t.Errorf("case 1 = %+v, want covered and decidable", clause)
+	}
+	o := outcomeOf(t, res, 4, "no clause matched")
+	if o.Unknown || !o.Covered {
+		t.Errorf("no clause matched = %+v, want covered and decidable", o)
+	}
+}
+
+func TestAnalyzeEmptySelectDefaultIsMeasured(t *testing.T) {
+	// Empty select clauses also get zero-statement counter blocks; the
+	// taken default must be reported as covered, not as uncovered.
+	const src = `package x
+
+func F(ch chan int) {
+	select {
+	case <-ch:
+	default:
+	}
+}
+`
+	res := buildSourceFixture(t, src, `package x
+
+import "testing"
+
+func TestF(t *testing.T) {
+	F(make(chan int))
+}
+`)
+	o := outcomeOf(t, res, 4, "default")
+	if !o.Covered || o.Unknown {
+		t.Errorf("default = %+v, want covered and decidable", o)
+	}
+}
+
+func TestAnalyzeFallthroughHidesNoClauseMatched(t *testing.T) {
+	// A fallthrough makes one switch entry increment two clause counters,
+	// so the sum of clause counters can reach the tag counter even though
+	// another entry matched no clause at all. The outcome is undecidable.
+	const src = `package x
+
+func F(n int) int {
+	r := 0
+	switch n {
+	case 1:
+		r++
+		fallthrough
+	case 2:
+		r++
+	}
+	return r
+}
+`
+	res := buildSourceFixture(t, src, `package x
+
+import "testing"
+
+func TestF(t *testing.T) {
+	F(1)
+	F(9)
+}
+`)
+	o := outcomeOf(t, res, 5, "no clause matched")
+	if !o.Unknown || o.Covered {
+		t.Errorf("no clause matched = %+v, want Unknown (fallthrough inflates the clause sum)", o)
+	}
+}
+
+func TestAnalyzeConditionlessForHasNoZeroIterationOutcome(t *testing.T) {
+	// A "for {}" loop has no condition: every entry executes the body at
+	// least once, so "zero iterations" is not a possible outcome.
+	const src = `package x
+
+func F(n int) int {
+	i := 0
+	for {
+		i++
+		if i >= n {
+			break
+		}
+	}
+	return i
+}
+`
+	res := buildSourceFixture(t, src, `package x
+
+import "testing"
+
+func TestF(t *testing.T) {
+	if F(3) != 3 {
+		t.Fatal("F(3)")
+	}
+}
+`)
+	b, ok := branchAt(res, 5)
+	if !ok {
+		t.Fatalf("no branch at line 5, got %+v", res.Branches)
+	}
+	if len(b.Outcomes) != 1 || b.Outcomes[0].Label != "body executed" || !b.Outcomes[0].Covered {
+		t.Errorf("outcomes = %+v, want only covered 'body executed'", b.Outcomes)
 	}
 }
 
@@ -1143,10 +1271,12 @@ func TestExprString(t *testing.T) {
 func TestCountAt(t *testing.T) {
 	fa := &fileAnalyzer{
 		name: "x.go",
-		fset: newFileSet(t, "package x\n\nfunc f() {\n\tif a {\n\t\tb()\n\t}\n}\n"),
+		fset: newFileSet(t, "package x\n\nfunc f() {\n\tif a {\n\t\tb() // padding for point-block position\n\t}\n}\n"),
 		blocks: []profile.Block{
 			{Start: profile.Position{Line: 3, Col: 11}, End: profile.Position{Line: 4, Col: 7}, Count: 7},
-			{Start: profile.Position{Line: 4, Col: 7}, End: profile.Position{Line: 6, Col: 3}, Count: 3},
+			{Start: profile.Position{Line: 4, Col: 7}, End: profile.Position{Line: 5, Col: 9}, Count: 3},
+			// Zero-statement block of an empty case clause.
+			{Start: profile.Position{Line: 5, Col: 9}, End: profile.Position{Line: 5, Col: 9}, Count: 4},
 		},
 	}
 
@@ -1160,6 +1290,8 @@ func TestCountAt(t *testing.T) {
 		{"inside the first block", 4, 2, 7, true},
 		{"exactly at the start of the second block", 4, 7, 3, true},
 		{"inside the second block", 5, 3, 3, true},
+		{"exactly at the point block", 5, 9, 4, true},
+		{"just after the point block", 5, 10, 0, false},
 		{"before the first block", 2, 1, 0, false},
 		{"after the last block", 7, 1, 0, false},
 	}

@@ -97,19 +97,22 @@ In all other cases the outcome is *not decidable*; such outcomes are excluded
 from the C1 denominator and reported separately as
 `outcomes not decidable by the counters`.
 
+A conditionless `for {}` has no loop condition and therefore no
+`zero iterations` outcome — only `body executed`.
+
 **`switch` / `type switch` / `select`**
 
 One outcome per clause (`case "a"`, `default`, `case int`, `recv`, `send …`),
-covered when the body of the clause ran. A construct without a `default`
-clause gets the additional outcome `no clause matched` (`no clause ready` for
-a `select`), which is covered when the construct was entered more often than
-the sum of its clause bodies.
+covered when the clause's coverage counter is greater than 0. Go emits a
+zero-statement counter block after the colon of an empty clause, so even
+`case 1:` with an empty body is measurable.
 
-A clause with an empty body cannot be measured: its counter stays 0 even when
-the clause matched. If such a clause exists, `no clause matched` is only
-decidable in the "not covered" direction (sum of the clause bodies equals the
-number of entries) and is otherwise reported as *not decidable*, because the
-counters cannot tell "matched the empty clause" from "matched nothing".
+A construct without a `default` clause gets the additional outcome
+`no clause matched` (`no clause ready` for a `select`), which is covered when
+the construct was entered more often than the sum of its clause counters. In
+a `switch` with `fallthrough`, one entry can increment several clause counters;
+if the sum therefore reaches the entry counter, `no clause matched` is reported
+as *not decidable* rather than falsely as "not covered".
 
 ### What is *not* measurable
 
@@ -173,8 +176,8 @@ make test && make cover
 ```
 
 ```
- C0  statement coverage :  96.88%  (465/480 statements)
- C1  branch coverage    :  94.67%  (284/300 branch outcomes)
+ C0  statement coverage :  96.93%  (473/488 statements)
+ C1  branch coverage    :  94.81%  (292/308 branch outcomes)
 ```
 
 The remaining uncovered outcomes are defensive code that cannot be reached with
